@@ -1,36 +1,28 @@
-import api from './client';
+import { PdfTemplate, PdfField } from "../types/Template";
+import client from "./client";
 
-export interface Template {
-  id: string;
-  title: string;
-  collegeName: string | null;
-  originalFileName: string;
-  createdAtUtc: string;
-}
+export const getTemplates = async (): Promise<PdfTemplate[]> => {
+  const res = await client.get<PdfTemplate[]>("/api/templates");
+  return res.data;
+};
 
-export async function getTemplates(): Promise<Template[]> {
-  const response = await api.get<Template[]>('/api/templates');
-  return response.data;
-}
-
-export async function uploadTemplate(
-  file: File,
-  title: string,
-  collegeName: string
-): Promise<Template> {
+export const uploadTemplate = async (file: File, title: string, collegeName: string): Promise<PdfTemplate> => {
   const formData = new FormData();
-  formData.append('file', file);
-  formData.append('title', title);
-  formData.append('collegeName', collegeName);
+  formData.append("file", file);
+  formData.append("title", title);
+  formData.append("collegeName", collegeName);
 
-  const response = await api.post<Template>('/api/templates', formData, {
-    headers: {
-      'Content-Type': 'multipart/form-data',
-    },
+  const res = await client.post<PdfTemplate>("/api/templates", formData, {
+    headers: { "Content-Type": "multipart/form-data" }
   });
-  return response.data;
-}
+  return res.data;
+};
 
-export function getTemplateFileUrl(templateId: string): string {
-  return `/api/templates/${templateId}/file`;
-}
+export const getTemplateFileUrl = (id: string) => {
+  return `${client.defaults.baseURL || ""}/api/templates/${id}/file`;
+};
+
+export const getTemplateFields = async (id: string): Promise<PdfField[]> => {
+  const res = await client.get<PdfField[]>(`/api/templates/${id}/fields`);
+  return res.data;
+};

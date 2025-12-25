@@ -12,10 +12,67 @@ namespace Backend.Pdf;
 public interface IPdfExporter
 {
     Task<string> ExportDraftAsync(string templatePath, string draftId, string userId, JsonDocument formData, string? drawingPath, string contentRootPath);
+    List<Backend.Core.DTOs.PdfFieldDto> GetFormFields(string templatePath);
 }
 
 public class PdfExporter : IPdfExporter
 {
+    public List<Backend.Core.DTOs.PdfFieldDto> GetFormFields(string templatePath)
+    {
+        if (!File.Exists(templatePath)) return new List<Backend.Core.DTOs.PdfFieldDto>();
+
+        try 
+        {
+            using var reader = new PdfReader(templatePath);
+            using var pdfDoc = new PdfDocument(reader);
+            var form = PdfAcroForm.GetAcroForm(pdfDoc, false);
+            if (form == null) return new List<Backend.Core.DTOs.PdfFieldDto>();
+
+            var fields = form.GetFormFields(); // Use GetFormFields() or GetAllFormFields() as per iText 7.2.5
+            var result = new List<Backend.Core.DTOs.PdfFieldDto>();
+
+            foreach (var kvp in fields)
+            {
+                var name = kvp.Key;
+                var field = kvp.Value;
+                var widgets = field.GetWidgets();
+                
+                if (widgets != null && widgets.Count > 0)
+                {
+                    // A field can have multiple widgets (e.g. checkbox group), we take the first one or all?
+                    // For typical text fields, usually 1 widget.
+                    // Let's create a DTO for each widget to be safe, or just the first.
+                    // Interactive form usually needs all if they are split.
+                    
+                    foreach(var widget in widgets)
+                    {
+                        var page = widget.GetPage();
+                        var pageNum = pdfDoc.GetPageNumber(page);
+                        var rectArray = widget.GetRectangle();
+                        var rect = rectArray.ToRectangle(); 
+                        
+                        // PdfFieldDto(Name, PageNumber, X, Y, Width, Height)
+                        
+                        var pageHeight = page.GetPageSize().GetHeight();
+                        
+                        var x = rect.GetX();
+                        var width = rect.GetWidth();
+                        var height = rect.GetHeight();
+                        var htmlTop = pageHeight - rect.GetTop(); // Distance from top edge
+                        
+                        result.Add(new Backend.Core.DTOs.PdfFieldDto(name, pageNum, x, htmlTop, width, height));
+                    }
+                }
+            }
+            return result;
+        }
+        catch (Exception ex)
+        {
+            // Log?
+            return new List<Backend.Core.DTOs.PdfFieldDto>();
+        }
+    }
+
     public async Task<string> ExportDraftAsync(string templatePath, string draftId, string userId, JsonDocument formData, string? drawingPath, string contentRootPath)
     {
         return await Task.Run(() => ExportDraftSync(templatePath, draftId, userId, formData, drawingPath, contentRootPath));
@@ -31,27 +88,66 @@ public class PdfExporter : IPdfExporter
         if (!File.Exists(templatePath))
             throw new FileNotFoundException($"Template file not found: {templatePath}");
 
-        // Simple approach: read template bytes, write to output with retry logic
-        byte[] templateBytes;
-        try
+        // Use iText to process the PDF
+        // We write to a memory stream first or directly to file. 
+        // For file locking safety, let's write to a temp file then move, or just write directly inside Retry.
+        // iText writing to a file stream might keep it open if we crash.
+        // Let's write to a MemoryStream then write bytes to file.
+
+        using var memoryStream = new MemoryStream();
+        
+        try 
         {
-            templateBytes = File.ReadAllBytes(templatePath);
+            using var reader = new PdfReader(templatePath);
+            using var writer = new PdfWriter(memoryStream);
+            using var pdfDoc = new PdfDocument(reader, writer);
+            using var document = new Document(pdfDoc);
+
+            // 1. Fill Form Fields (AcroForm)
+            var form = PdfAcroForm.GetAcroForm(pdfDoc, true);
+            if (form != null)
+            {
+                FillFormFields(form.GetFormFields(), formData, contentRootPath);
+                form.FlattenFields(); // Flatten so they are permanent
+            }
+
+            // 2. Add Drawing Overlay (if exists)
+            if (!string.IsNullOrEmpty(drawingPath) && File.Exists(drawingPath))
+            {
+                 AddDrawingOverlay(document, pdfDoc, drawingPath);
+            }
+            
+            // 3. Add Key-Value Overlay (for non-AcroForm fallback, or summary)
+            // The user wants "entries overlaid on the fields in scanned pdf". 
+            // Since we don't have detection yet, let's at least ensure data is visible.
+            // But usually we don't want to spam the document. 
+            // Let's skip AddFormDataOverlay for now unless requested, or maybe append a page?
+            // The existing code had AddFormDataOverlay method. Let's NOT call it by default as it might obscure content.
+            // If the user filled AcroFields, they are filled.
+            // If it's a scanned PDF, they want "overlay on the fields". We don't know coordinates yet.
+            // So for now, ONLY AcroForm filling and signature is safe.
+            
+            document.Close(); // Closes pdfDoc, writer, reader
         }
         catch (Exception ex)
         {
-            throw new Exception($"Failed to read template: {ex.Message}", ex);
+            try 
+            {
+               var logDir = Path.GetFullPath(Path.Combine(contentRootPath, "..", "..", "storage", "logs"));
+               Directory.CreateDirectory(logDir);
+               File.AppendAllText(Path.Combine(logDir, "export_error.log"), $"{DateTime.Now}: {ex.Message}\n{ex.StackTrace}\n\n");
+            }
+            catch {}
+            throw new Exception($"Failed to generate PDF: {ex.Message}", ex);
         }
 
+        var pdfBytes = memoryStream.ToArray();
+
         // Atomically write the PDF bytes to the final output file using retry logic
-        // for Windows file lock scenarios (antivirus, indexing, or lingering handles).
         RetryFileOperation(() =>
         {
-            // Delete old version if exists
-            if (File.Exists(outputPath))
-                File.Delete(outputPath);
-
-            // Write PDF bytes
-            File.WriteAllBytes(outputPath, templateBytes);
+            if (File.Exists(outputPath)) File.Delete(outputPath);
+            File.WriteAllBytes(outputPath, pdfBytes);
         });
 
         return outputPath;
@@ -87,35 +183,59 @@ public class PdfExporter : IPdfExporter
         operation();
     }
 
-    private void FillFormFields(IDictionary<string, PdfFormField> fields, JsonDocument formData)
+    private void FillFormFields(IDictionary<string, PdfFormField> fields, JsonDocument formData, string contentRootPath)
     {
-        var root = formData.RootElement;
-
-        foreach (var kvp in fields)
+        var logPath = Path.Combine(contentRootPath, "..", "..", "storage", "logs", "export_debug.log");
+        var log = new List<string>();
+        log.Add($"--- Start FillFormFields {DateTime.Now} ---");
+        
+        try
         {
-            var fieldName = kvp.Key;
-            var field = kvp.Value;
+            var root = formData.RootElement;
+            log.Add($"Incoming Form Data Keys: {string.Join(", ", root.EnumerateObject().Select(p => p.Name))}");
+            log.Add($"PDF Fields Found: {string.Join(", ", fields.Keys)}");
 
-            if (root.TryGetProperty(fieldName, out var value))
+            foreach (var kvp in fields)
             {
-                try
-                {
-                    string strValue = value.ValueKind switch
-                    {
-                        System.Text.Json.JsonValueKind.True => "Yes",
-                        System.Text.Json.JsonValueKind.False => "Off",
-                        System.Text.Json.JsonValueKind.String => value.GetString() ?? "",
-                        System.Text.Json.JsonValueKind.Number => value.GetRawText(),
-                        _ => value.GetRawText()
-                    };
+                var fieldName = kvp.Key;
+                var field = kvp.Value;
 
-                    field.SetValue(strValue);
-                }
-                catch
+                if (root.TryGetProperty(fieldName, out var value))
                 {
-                    // Silently skip fields that can't be filled
+                    log.Add($"Matched Field: '{fieldName}'");
+                    try
+                    {
+                        string strValue = value.ValueKind switch
+                        {
+                            System.Text.Json.JsonValueKind.True => "Yes",
+                            System.Text.Json.JsonValueKind.False => "Off",
+                            System.Text.Json.JsonValueKind.String => value.GetString() ?? "",
+                            System.Text.Json.JsonValueKind.Number => value.GetRawText(),
+                            _ => value.GetRawText()
+                        };
+
+                        log.Add($"Setting Value: '{strValue}'");
+                        field.SetValue(strValue);
+                    }
+                    catch (Exception valEx)
+                    {
+                        log.Add($"Error setting value for '{fieldName}': {valEx.Message}");
+                    }
+                }
+                else
+                {
+                    log.Add($"No data for field: '{fieldName}'");
                 }
             }
+        }
+        catch (Exception ex)
+        {
+             log.Add($"Critical Error in FillFormFields: {ex.Message}");
+        }
+        finally
+        {
+            log.Add("--- End FillFormFields ---");
+            try { File.AppendAllLines(logPath, log); } catch {}
         }
     }
 

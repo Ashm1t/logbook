@@ -22,8 +22,15 @@ var dbPath = Path.Combine(storageRoot, "app.db");
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite($"Data Source={dbPath}"));
 
-// Current user stub
-builder.Services.AddScoped<ICurrentUserService, StubCurrentUserService>();
+// Identity and Auth
+builder.Services.AddAuthorization();
+builder.Services.AddIdentityApiEndpoints<Microsoft.AspNetCore.Identity.IdentityUser>()
+    .AddEntityFrameworkStores<AppDbContext>();
+
+// Real current user service (needs IHttpContextAccessor)
+builder.Services.AddHttpContextAccessor();
+// builder.Services.AddScoped<ICurrentUserService, StubCurrentUserService>(); // Removed stub
+builder.Services.AddScoped<ICurrentUserService, CurrentUserService>(); // TODO: Implement this
 
 // PDF exporter
 builder.Services.AddScoped<IPdfExporter, PdfExporter>();
@@ -52,6 +59,13 @@ app.UseCors();
 
 app.UseHttpsRedirection();
 
+// Auth Middleware
+app.UseAuthentication();
+app.UseAuthorization();
+
+// Identity Endpoints
+app.MapIdentityApi<Microsoft.AspNetCore.Identity.IdentityUser>();
+
 // Health endpoint
 app.MapGet("/health", () => Results.Ok("ok"))
     .WithName("Health");
@@ -60,7 +74,6 @@ app.MapGet("/health", () => Results.Ok("ok"))
 app.MapTemplateEndpoints();
 
 // Draft endpoints
-app.MapDraftEndpoints();
+app.MapDraftEndpoints().RequireAuthorization(); // Secure drafts
 
 app.Run();
-

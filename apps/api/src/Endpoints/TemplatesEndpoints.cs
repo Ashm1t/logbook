@@ -115,6 +115,20 @@ endpoints.MapGet("/api/templates/{id:guid}/file", async (Guid id, AppDbContext d
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status404NotFound);
 
+        // GET /api/templates/{id}/fields
+        endpoints.MapGet("/api/templates/{id:guid}/fields", async (Guid id, AppDbContext db, Backend.Pdf.IPdfExporter exporter) =>
+        {
+            var tpl = await db.PdfTemplates.AsNoTracking().FirstOrDefaultAsync(t => t.Id == id);
+            if (tpl is null) return Results.NotFound(new { error = "Template not found." });
+            if (!File.Exists(tpl.StoredPath)) return Results.NotFound(new { error = "Template file missing." });
+            
+            var fields = exporter.GetFormFields(tpl.StoredPath);
+            return Results.Ok(fields);
+        })
+        .WithName("GetTemplateFields")
+        .Produces<List<Backend.Core.DTOs.PdfFieldDto>>(StatusCodes.Status200OK)
+        .Produces(StatusCodes.Status404NotFound);
+
 		return endpoints;
 	}
 }

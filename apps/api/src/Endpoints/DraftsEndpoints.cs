@@ -190,7 +190,10 @@ public static class DraftsEndpoints
         endpoints.MapGet("/api/drafts/{id:guid}/export/file", async (Guid id, ICurrentUserService currentUser, AppDbContext db, IHostEnvironment env) =>
         {
             var userId = currentUser.GetUserId();
-            var draft = await db.PdfDrafts.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id && d.UserId == userId);
+            var draft = await db.PdfDrafts.AsNoTracking()
+                .Include(d => d.Template)
+                .FirstOrDefaultAsync(d => d.Id == id && d.UserId == userId);
+                
             if (draft is null) return Results.NotFound();
 
             var exportsDir = Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "..", "storage", "exports", userId));
@@ -201,7 +204,20 @@ public static class DraftsEndpoints
 
             // Read file as bytes to avoid holding open file handles (Windows file lock issue)
             var fileBytes = File.ReadAllBytes(exportPath);
-            return Results.File(fileBytes, "application/pdf", fileDownloadName: $"{id}.pdf");
+            
+            var filename = "export.pdf";
+            if (draft.Template != null && !string.IsNullOrWhiteSpace(draft.Template.Title))
+            {
+                 // Sanitize filename
+                 var safeTitle = string.Join("_", draft.Template.Title.Split(Path.GetInvalidFileNameChars()));
+                 filename = $"{safeTitle}_v{draft.Version}.pdf";
+            }
+            else
+            {
+                 filename = $"{id}.pdf";
+            }
+
+            return Results.File(fileBytes, "application/pdf", fileDownloadName: filename);
         })
         .WithName("GetDraftExportFile")
         .Produces(StatusCodes.Status200OK)
